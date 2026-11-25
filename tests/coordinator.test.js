@@ -5,7 +5,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
 function create(options = {}) {
-    return new ConversationCoordinator({ quietMs: 5, maxWaitMs: 25, shouldReply: async () => true,
+    return new ConversationCoordinator({ quietMs: 5, maxWaitMs: 25, observeMs: 5, shouldReply: async () => true,
         generate: async batch => batch.join(","), deliver: async () => {}, onError: error => { throw error; }, ...options });
 }
 
@@ -22,7 +22,7 @@ test("bursts are collected before one generation", async () => {
 
 test("continuous arrivals hit the hard deadline", async () => {
     const started = deferred();
-    const c = create({ quietMs: 100, maxWaitMs: 20, generate: async () => { started.resolve(); return "answer"; } });
+    const c = create({ quietMs: 100, maxWaitMs: 20, observeMs: 20, generate: async () => { started.resolve(); return "answer"; } });
     c.submit("key", 0);
     const interval = setInterval(() => c.submit("key", 1), 2);
     try {
@@ -30,20 +30,19 @@ test("continuous arrivals hit the hard deadline", async () => {
     } finally { clearInterval(interval); await c.close(); }
 });
 
-test("only one revision precedes delivery; later arrivals become a new batch", async () => {
-    const releases = [deferred(), deferred(), deferred()];
-    const starts = [deferred(), deferred(), deferred()];
+test("follow-ups do not delay a completed answer or trigger a combined regeneration", async () => {
+    const releases = [deferred(), deferred()];
+    const starts = [deferred(), deferred()];
     const batches = [], sent = [];
     const c = create({ generate: async batch => {
         const i = batches.length; batches.push(batch); starts[i].resolve(); await releases[i].promise; return `answer-${i}`;
     }, deliver: async (_, answer) => sent.push(answer) });
     c.submit("key", "a"); await starts[0].promise;
     c.submit("key", "b"); releases[0].resolve(); await starts[1].promise;
-    c.submit("key", "c"); releases[1].resolve(); await starts[2].promise;
-    assert.deepEqual(sent, ["answer-1"]);
-    releases[2].resolve(); await c.close();
-    assert.deepEqual(batches, [["a"], ["a", "b"], ["c"]]);
-    assert.deepEqual(sent, ["answer-1", "answer-2"]);
+    assert.deepEqual(sent, ["answer-0"]);
+    releases[1].resolve(); await c.close();
+    assert.deepEqual(batches, [["a"], ["b"]]);
+    assert.deepEqual(sent, ["answer-0", "answer-1"]);
 });
 
 test("suppression cancels the in-flight reply and pending messages", async () => {
@@ -72,4 +71,15 @@ test("failure of one batch does not discard posts accepted during generation", a
     c.submit('key', 'a'); await start.promise; c.submit('key', 'b'); release.resolve(); await c.close();
     assert.equal(errors.length, 1);
     assert.deepEqual(sent, ['b']);
+});
+
+test('a validated classifier target earlier in the batch is carried to generation and delivery', async () => {
+    const first = {id:'1'}, second = {id:'2'};
+    const targets = [];
+    const c = create({ shouldReply: async () => ({ target: first, reply_goal: 'answer the first request' }),
+        generate: async (batch, target, decision) => { targets.push(target); assert.equal(decision.reply_goal, 'answer the first request'); return 'answer'; },
+        deliver: async target => targets.push(target) });
+    c.submit('channel', first); c.submit('channel', second);
+    await sleep(15); await c.close();
+    assert.deepEqual(targets, [first, first]);
 });

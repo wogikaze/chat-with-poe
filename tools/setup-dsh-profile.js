@@ -28,14 +28,19 @@ async function enableGemini4ThinkingLevel() {
         .find(filename => existsSync(filename));
     if (!piAiPath) throw new Error("The selected DSH runtime has no pi-ai Vertex adapter.");
     let source = await readFile(piAiPath, "utf8");
-    if (source.includes("/gemini-4-argon/.test(id)")) return;
+    if (source.includes("/gemini-4-(?:argon|carbon)/.test(id)")) return;
+    if (source.includes("/gemini-4-argon/.test(id)")) {
+        source = source.replace("/gemini-4-argon/.test(id)", "/gemini-4-(?:argon|carbon)/.test(id)");
+        await writeFile(piAiPath, source);
+        return;
+    }
     const catalogPattern = String.raw`/gemini-3(?:\.\d+)?-(?:pro|flash)/.test(id) ||`;
     if (!source.includes(catalogPattern)) {
-        throw new Error(`Could not add Gemini 4 Argon thinking-level support to ${piAiPath}; the installed pi-ai source changed.`);
+        throw new Error(`Could not add Gemini 4 thinking-level support to ${piAiPath}; the installed pi-ai source changed.`);
     }
-    source = source.replace(catalogPattern, `${catalogPattern}\n        /gemini-4-argon/.test(id) ||`);
+    source = source.replace(catalogPattern, `${catalogPattern}\n        /gemini-4-(?:argon|carbon)/.test(id) ||`);
     await writeFile(piAiPath, source);
-    console.log("Enabled Gemini 4 Argon thinking-level requests in the installed Vertex adapter.");
+    console.log("Enabled Gemini 4 thinking-level requests in the installed Vertex adapter.");
 }
 
 async function run(args, { printStdout = true } = {}) {

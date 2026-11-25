@@ -16,7 +16,7 @@ export function createVertexChatClient({ projectId, location = "global", auth, f
         return clientPromise;
     };
 
-    return async function complete({ model, messages, maxTokens, signal }) {
+    return async function complete({ model, messages, maxTokens, signal, responseSchema }) {
         signal?.throwIfAborted();
         const project = projectId || await credentials.getProjectId();
         if (typeof project !== "string" || !/^[a-z0-9][a-z0-9-]{0,127}$/.test(project)) {
@@ -35,6 +35,7 @@ export function createVertexChatClient({ projectId, location = "global", auth, f
                 role: row.role === "assistant" ? "model" : "user", parts: [{ text: row.content }],
             })),
             generationConfig: { temperature: 0, maxOutputTokens: maxTokens,
+                ...(responseSchema ? { responseMimeType: "application/json", responseSchema } : {}),
                 thinkingConfig: modelId.startsWith("gemini-2") ? { thinkingBudget: 0, includeThoughts: false }
                     : { thinkingLevel: "MINIMAL", includeThoughts: false } },
         } : { model, messages, max_tokens: maxTokens, temperature: 0,

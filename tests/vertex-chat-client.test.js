@@ -71,3 +71,15 @@ test("truncated conversion results are rejected instead of silently returned", a
         fetchImpl: async () => new Response(JSON.stringify({ choices: [{ finish_reason: "length", message: { content: "partial" } }] }), { status: 200 }) });
     await assert.rejects(complete(input), error => error.code === "IM_TRUNCATED");
 });
+
+test("classifier JSON schema reaches the native Gemini API", async () => {
+    let body;
+    const complete = createVertexChatClient({ projectId: 'test-project', auth, fetchImpl: async (_url, options) => {
+        body = JSON.parse(options.body);
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"needs_reply":false,"confidence":1}' }] } }] }));
+    } });
+    const responseSchema = { type: 'OBJECT', properties: { needs_reply: { type: 'BOOLEAN' } } };
+    await complete({ ...input, model: 'gemini-3.1-flash-lite', responseSchema });
+    assert.equal(body.generationConfig.responseMimeType, 'application/json');
+    assert.deepEqual(body.generationConfig.responseSchema, responseSchema);
+});

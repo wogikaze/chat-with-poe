@@ -118,6 +118,6 @@ test("empty IM does not call the model and errors do not expose upstream text", 
         startTyping: () => () => {}, reply: async (_, text) => sent.push(text) });
     await dispatch(message("/im")); assert.equal(calls, 0);
     await dispatch(message("/im test")); assert.equal(calls, 1);
-    assert.ok(sent.every(text => !text.includes("DUMMY_SECRET")));
+    assert.deepEqual(sent, ["変換するテキストを入力してください。"]);
     assert.ok(!formatImError(new Error("DUMMY_SECRET")).includes("DUMMY_SECRET"));
 });

@@ -1,7 +1,9 @@
 import "dotenv/config";
 import { logError } from "./errors.js";
+import { createRunObserver } from "./dsh-timing.js";
+import { logEvent } from "./telemetry.js";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DeepSeekHarness } from "@deepseek-ai/dsh-sdk-client";
@@ -9,13 +11,8 @@ import { DeepSeekHarness } from "@deepseek-ai/dsh-sdk-client";
 const projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const patchPath = path.join(projectRoot, "dsh", "poe.patch.yml");
 
-let harness = null;
-let startPromise = null;
-let closingPromise = null;
-let idleTimer = null;
+const slots = new Map();
 let activeRuns = 0;
-let harnessSessionNamespace = null;
-const runtimeSessions = new Map();
 const sessionQueues = new Map();
 
 function boundedNumber(value, fallback, min, max) {
@@ -29,59 +26,69 @@ function expandHome(value) {
     return value;
 }
 
-function createHarness() {
+export const REPLY_MODEL = "claude-opus-5-5";
+const fallbackModel = "gemini-3.1-pro-preview";
+const replyModels = [REPLY_MODEL, fallbackModel];
+
+function providerFor(model) {
+    return model === REPLY_MODEL ? "anthropic" : "google-vertex";
+}
+
+function createHarness(model = REPLY_MODEL) {
     const defaultDshBin = path.join(projectRoot, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
     const dshBin = process.env.DSH_BIN || defaultDshBin;
     if (!existsSync(dshBin)) throw new Error(`DSH launcher not found at ${dshBin}; set DSH_BIN in .env.`);
-    const model = process.env.DSH_MODEL || process.env.GOOGLE_GEMINI_MODEL || "gemini-4-argon";
     const profile = process.env.DSH_PROFILE || "poe";
     const dshHome = expandHome(process.env.DSH_HOME);
     const childEnv = { ...process.env, DSH_PERMISSION_MODE: process.env.DSH_PERMISSION_MODE || "read-only" };
     if (dshHome) childEnv.DSH_HOME = dshHome;
+    // DSH rejects bootstrap variables in a project .env even when inherited.
+    // dotenv has already loaded the bot settings; pass them via env instead.
+    const processCwd = path.join(projectRoot, "data", "dsh-launch");
+    mkdirSync(processCwd, { recursive: true, mode: 0o700 });
     return new DeepSeekHarness({
         dshBin,
         profile,
         patches: [patchPath],
         ...(dshHome ? { dshHome } : {}),
         cwd: projectRoot,
-        processCwd: projectRoot,
-        provider: process.env.DSH_PROVIDER || "google-vertex",
+        processCwd,
+        provider: providerFor(model),
         model,
-        reasoningEffort: "medium",
-        maxTokens: boundedNumber(process.env.DSH_MAX_TOKENS, 8192, 256, 131072),
+        reasoningEffort: process.env.DSH_REASONING_EFFORT || "medium",
+        maxTokens: boundedNumber(process.env.DSH_MAX_TOKENS, 16384, 256, 131072),
         initializeTimeoutMs: boundedNumber(process.env.DSH_START_TIMEOUT_MS, 30_000, 1_000, 120_000),
-        requestTimeoutMs: boundedNumber(process.env.DSH_TURN_TIMEOUT_MS, 120_000, 5_000, 15 * 60_000),
+        // JSON-RPC prompt admission only; never a deadline for model/tool work.
+        requestTimeoutMs: 30_000,
         env: childEnv,
     });
 }
 
-async function getHarness() {
-    if (closingPromise) await closingPromise;
-    if (harness) return harness;
-    if (!startPromise) {
-        const candidate = createHarness();
-        startPromise = candidate.start().then(() => {
-            harness = candidate;
+async function getHarness(model) {
+    let slot = slots.get(model);
+    if (!slot) { slot = {}; slots.set(model, slot); }
+    if (slot.closingPromise) await slot.closingPromise;
+    if (slot.harness) return slot;
+    if (!slot.startPromise) {
+        const candidate = createHarness(model);
+        slot.startPromise = candidate.start().then(() => {
+            slot.harness = candidate;
             // The SDK can reuse a named session while this DSH subprocess
             // lives, but cannot reopen session IDs persisted by an older one.
-            harnessSessionNamespace = randomUUID().replaceAll("-", "").slice(0, 16);
-            return candidate;
+            slot.namespace = randomUUID().replaceAll("-", "").slice(0, 16);
+            return slot;
         }).finally(() => {
-            startPromise = null;
+            slot.startPromise = null;
         });
     }
-    return startPromise;
+    return slot.startPromise;
 }
 
-function openSession(instance, sessionId) {
-    let session = runtimeSessions.get(sessionId);
-    if (session) return session;
-
-    // The SDK's named-session handle resumes an existing id or creates it on
-    // its first prompt; it does not expose a separate resumeSession method.
-    session = instance.session(sessionId);
-    runtimeSessions.set(sessionId, session);
-    return session;
+export async function warmDsh() {
+    const started = Date.now();
+    const model = process.env.ANTHROPIC_API_KEY?.trim() ? REPLY_MODEL : fallbackModel;
+    await getHarness(model);
+    logEvent('harness_ready', { model, duration_ms: Date.now() - started });
 }
 
 function isClosedTransportError(error) {
@@ -89,36 +96,16 @@ function isClosedTransportError(error) {
         .test(String(error?.message || error || ""));
 }
 
-async function discardHarness(instance) {
-    if (harness !== instance) return;
-    clearTimeout(idleTimer);
-    harness = null;
-    harnessSessionNamespace = null;
-    runtimeSessions.clear();
-    closingPromise = instance.close().catch(error => {
+async function discardHarness(slot, instance) {
+    if (slot.harness !== instance) return;
+    slot.harness = null;
+    slot.namespace = null;
+    slot.closingPromise = instance.close().catch(error => {
         logError("harness_cleanup_failed", error);
     }).finally(() => {
-        closingPromise = null;
+        slot.closingPromise = null;
     });
-    await closingPromise;
-}
-
-function scheduleIdleClose() {
-    clearTimeout(idleTimer);
-    if (activeRuns > 0 || !harness) return;
-    idleTimer = setTimeout(() => {
-        if (activeRuns > 0 || !harness) return;
-        const closing = harness;
-        harness = null;
-        harnessSessionNamespace = null;
-        runtimeSessions.clear();
-        closingPromise = closing.close().catch(error => {
-            logError("harness_shutdown_failed", error);
-        }).finally(() => {
-            closingPromise = null;
-        });
-    }, boundedNumber(process.env.DSH_IDLE_TIMEOUT_MS, 5 * 60_000, 30_000, 60 * 60_000));
-    idleTimer.unref?.();
+    await slot.closingPromise;
 }
 
 function queueSession(sessionId, task) {
@@ -132,54 +119,78 @@ function queueSession(sessionId, task) {
     });
 }
 
-export function runInDsh({ sessionId, content, ephemeral = false }) {
+export function runInDsh({ sessionId, content }) {
+    const queuedAt = Date.now();
     const sessionKey = String(sessionId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
     if (!sessionKey) throw new Error("A DSH session is required.");
-    clearTimeout(idleTimer);
     activeRuns++;
     return queueSession(sessionKey, async () => {
+        const queueMs = Date.now() - queuedAt;
         try {
-            for (let attempt = 0; ; attempt++) {
+            let lastError;
+            for (const model of replyModels) {
+              if (model === REPLY_MODEL && !process.env.ANTHROPIC_API_KEY?.trim()) {
+                logEvent("harness_model_skipped", { model, reason: "missing_credential" });
+                continue;
+              }
+              for (let attempt = 0; ; attempt++) {
                 let instance;
+                let slot;
                 try {
-                    instance = await getHarness();
-                    const scopedSessionId = `${harnessSessionNamespace}-${sessionKey}`;
-                    const session = ephemeral ? instance.session(scopedSessionId) : openSession(instance, scopedSessionId);
-                    const result = await session.run(content);
-                    return result.finalResponse?.trim() || "回答を生成できませんでした。";
+                    const startupAt = Date.now();
+                    slot = await getHarness(model);
+                    instance = slot.harness;
+                    const startupMs = Date.now() - startupAt;
+                    const scopedSessionId = `${slot.namespace}-${sessionKey}-${randomUUID()}`;
+                    // Keep the process warm, but never reuse conversation history.
+                    const session = instance.session(scopedSessionId);
+                    const observe = createRunObserver({ model, runId: randomUUID(),
+                        stage: sessionKey.startsWith('memory-') ? 'memory' : 'reply', queueMs, startupMs });
+                    let result;
+                    try {
+                        result = await session.run(content, { onNotification: observe.notification });
+                        const failure = result.events?.findLast(event => event.type === 'turn/end' && event.data?.reason?.kind === 'error');
+                        if (failure) {
+                            const code = failure.data.reason.error?.code;
+                            throw new Error(code === 'RATE_LIMIT' ? 'RATE_LIMIT' : 'Model generation failed');
+                        }
+                        if (!result.finalResponse?.trim()) throw new Error('Model returned an empty response');
+                        observe.complete();
+                    } catch (error) {
+                        observe.complete(true);
+                        throw error;
+                    }
+                    return result.finalResponse.trim();
                 } catch (error) {
-                    if (attempt > 0 || !isClosedTransportError(error)) throw error;
-                    logError("harness_transport_retry", error);
-                    if (instance) await discardHarness(instance);
-                    await new Promise(resolve => setTimeout(resolve, 500));
+                    if (attempt === 0 && isClosedTransportError(error)) {
+                        logError("harness_transport_retry", error, { model });
+                        if (instance) await discardHarness(slot, instance);
+                        await new Promise(resolve => setTimeout(resolve, 500));
+                        continue;
+                    }
+                    lastError = error;
+                    logError("harness_model_failed", error, { model });
+                    break;
                 }
+              }
             }
+            throw lastError;
         } finally {
             activeRuns--;
-            scheduleIdleClose();
         }
     });
 }
 
 export async function closeDsh() {
-    clearTimeout(idleTimer);
-    if (startPromise) await startPromise.catch(() => {});
+    await Promise.all([...slots.values()].map(slot => slot.startPromise?.catch(() => {})));
     const drainUntil = Date.now() + 15_000;
     while (activeRuns > 0 && Date.now() < drainUntil) {
         await new Promise(resolve => setTimeout(resolve, 200));
     }
-    if (!harness) {
-        if (closingPromise) await closingPromise;
-        return;
-    }
-    const closing = harness;
-    harness = null;
-    harnessSessionNamespace = null;
-    runtimeSessions.clear();
-    closingPromise = closing.close().finally(() => {
-        closingPromise = null;
-    });
-    await closingPromise;
+    await Promise.all([...slots.values()].map(async slot => {
+        if (slot.closingPromise) await slot.closingPromise;
+        if (slot.harness) await discardHarness(slot, slot.harness);
+    }));
 }
 
-console.log(`Using DeepSeek Harness profile ${process.env.DSH_PROFILE || "poe"} (provider: ${process.env.DSH_PROVIDER || "google-vertex"}, model: ${process.env.DSH_MODEL || process.env.GOOGLE_GEMINI_MODEL || "gemini-4-argon"}).`);
+console.log(`DSH reply route: ${REPLY_MODEL} (Anthropic) → ${fallbackModel} (Vertex AI).`);
