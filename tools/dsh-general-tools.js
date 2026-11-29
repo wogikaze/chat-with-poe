@@ -1,3 +1,4 @@
+import { logError } from "./errors.js";
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { readDocument } from './document-reader.js';
 import { dateTime, inspectData } from './data-tools.js';
@@ -14,7 +15,10 @@ export function apply(ctx) {
                 const result = JSON.stringify(await handler(args, { signal: exec.signal }));
                 if (result.length > 35000) return JSON.stringify({ error: 'Result too large; narrow the input or requested range' });
                 return result;
-            } catch (error) { return JSON.stringify({ error: error.message }); }
+            } catch (error) {
+                logError("general_tool_failed", error, { tool: name });
+                return JSON.stringify({ error: error.message });
+            }
         },
     }));
     register('read_document', 'Read a public URL or Discord attachment containing PDF, plain text, source code, Markdown, CSV, JSON or XML. No host file paths. PDF supports 1–20 pages per call (no OCR). Read long text in windows with offset/length and next_offset. For HTML pages use web_fetch. For nontrivial calculations/data transformations use execute_code Python or SQL.', {

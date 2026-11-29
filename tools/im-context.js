@@ -1,3 +1,5 @@
+import { logError } from "./errors.js";
+
 // Text-only context, scoped to messages preceding this invocation in its channel.
 // Discord REST cannot be cancelled here; its result is discarded after the bound.
 export async function loadImContext(source, signal, timeoutMs = 1000) {
@@ -14,11 +16,17 @@ export async function loadImContext(source, signal, timeoutMs = 1000) {
         signal?.throwIfAborted();
         const fetched = channel?.messages?.fetch
             ? Promise.resolve().then(() => channel.messages.fetch({ before, limit: 8 }))
-                .then(messages => [...messages.values()].filter(eligible)).catch(() => cached)
+                .then(messages => [...messages.values()].filter(eligible)).catch(error => {
+                    logError("im_context_fetch_failed", error, { channel_id: channelId, message_id: before });
+                    return cached;
+                })
             : Promise.resolve(cached);
         const recent = await Promise.race([
             fetched,
-            new Promise(resolve => { timer = setTimeout(() => resolve(cached), timeoutMs); }),
+            new Promise(resolve => { timer = setTimeout(() => {
+                logError("im_context_fetch_timeout", { code: "ETIMEDOUT" }, { channel_id: channelId, message_id: before });
+                resolve(cached);
+            }, timeoutMs); }),
             new Promise((_, reject) => {
                 onAbort = () => reject(signal.reason);
                 signal?.addEventListener('abort', onAbort, { once: true });

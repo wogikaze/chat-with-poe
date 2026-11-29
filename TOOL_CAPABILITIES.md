@@ -1,6 +1,6 @@
 # Poe tools
 
-Ordinary conversation, investigation and memory review use `DSH_REPLY_MODEL`, falling back to `DSH_MODEL`, `GOOGLE_GEMINI_MODEL`, then `gemini-4-carbon`. Reasoning defaults to medium (`DSH_REASONING_EFFORT`) and output to 16,384 tokens (`DSH_MAX_TOKENS`). Flash Lite remains the separate automatic-reply classifier and `/im` fallback; neither generates ordinary answers. Search uses `DSH_SEARCH_MODEL` (default `gemini-3.1-pro-preview`) through existing Vertex ADC. Pro grounding was verified live; Argon grounding exceeded the retrieval deadline, so it is not the search default.
+Ordinary conversation, investigation and memory review use Claude Opus 5.5 through Anthropic. Reasoning defaults to medium (`DSH_REASONING_EFFORT`) and output to 16,384 tokens (`DSH_MAX_TOKENS`). Flash Lite remains the separate automatic-reply classifier and `/im` fallback; neither generates ordinary answers. Search uses `DSH_SEARCH_MODEL` (default `gemini-3.1-pro-preview`) through existing Vertex ADC. Pro grounding was verified live; Argon grounding exceeded the retrieval deadline, so it is not the search default.
 
 | Tool | Capability | Limits |
 | --- | --- | --- |

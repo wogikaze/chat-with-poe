@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { logError } from "./errors.js";
 import { createRunObserver } from "./dsh-timing.js";
-import { logEvent } from "./telemetry.js";
+import { logEvent, metadata } from "./telemetry.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
@@ -27,11 +27,10 @@ function expandHome(value) {
 }
 
 export const REPLY_MODEL = "claude-opus-5-5";
-const fallbackModel = "gemini-3.1-pro-preview";
-const replyModels = [REPLY_MODEL, fallbackModel];
+const replyModels = [REPLY_MODEL];
 
 function providerFor(model) {
-    return model === REPLY_MODEL ? "anthropic" : "google-vertex";
+    return "anthropic";
 }
 
 function createHarness(model = REPLY_MODEL) {
@@ -40,7 +39,7 @@ function createHarness(model = REPLY_MODEL) {
     if (!existsSync(dshBin)) throw new Error(`DSH launcher not found at ${dshBin}; set DSH_BIN in .env.`);
     const profile = process.env.DSH_PROFILE || "poe";
     const dshHome = expandHome(process.env.DSH_HOME);
-    const childEnv = { ...process.env, DSH_PERMISSION_MODE: process.env.DSH_PERMISSION_MODE || "read-only" };
+    const childEnv = { ...process.env, DSH_PERMISSION_MODE: process.env.DSH_PERMISSION_MODE || "read-only", POE_DSH_CHILD: "1" };
     if (dshHome) childEnv.DSH_HOME = dshHome;
     // DSH rejects bootstrap variables in a project .env even when inherited.
     // dotenv has already loaded the bot settings; pass them via env instead.
@@ -71,7 +70,20 @@ async function getHarness(model) {
     if (slot.harness) return slot;
     if (!slot.startPromise) {
         const candidate = createHarness(model);
-        slot.startPromise = candidate.start().then(() => {
+        const startup = candidate.start();
+        const child = candidate.client?.child;
+        if (child?.stderr) {
+            child.stderr.on("data", chunk => {
+                for (const line of chunk.toString("utf8").split(/\r?\n/)) {
+                    if (line.trim()) logError("dsh_stderr", line, { model, provider: providerFor(model) });
+                }
+            });
+            child.once("error", error => logError("dsh_process_spawn_failed", error, { model, provider: providerFor(model) }));
+            child.once("exit", (code, signal) => logEvent("dsh_process_exited", {
+                model, provider: providerFor(model), exit_code: code, reason: signal,
+            }));
+        }
+        slot.startPromise = startup.then(() => {
             slot.harness = candidate;
             // The SDK can reuse a named session while this DSH subprocess
             // lives, but cannot reopen session IDs persisted by an older one.
@@ -86,7 +98,7 @@ async function getHarness(model) {
 
 export async function warmDsh() {
     const started = Date.now();
-    const model = process.env.ANTHROPIC_API_KEY?.trim() ? REPLY_MODEL : fallbackModel;
+    const model = REPLY_MODEL;
     await getHarness(model);
     logEvent('harness_ready', { model, duration_ms: Date.now() - started });
 }
@@ -119,7 +131,7 @@ function queueSession(sessionId, task) {
     });
 }
 
-export function runInDsh({ sessionId, content }) {
+export function runInDsh({ sessionId, content, context }) {
     const queuedAt = Date.now();
     const sessionKey = String(sessionId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
     if (!sessionKey) throw new Error("A DSH session is required.");
@@ -128,12 +140,10 @@ export function runInDsh({ sessionId, content }) {
         const queueMs = Date.now() - queuedAt;
         try {
             let lastError;
+            const stage = sessionKey.startsWith("memory-") ? "memory" : "reply";
             for (const model of replyModels) {
-              if (model === REPLY_MODEL && !process.env.ANTHROPIC_API_KEY?.trim()) {
-                logEvent("harness_model_skipped", { model, reason: "missing_credential" });
-                continue;
-              }
               for (let attempt = 0; ; attempt++) {
+                const fields = { ...context, model, stage, provider: providerFor(model), run_id: randomUUID() };
                 let instance;
                 let slot;
                 try {
@@ -144,15 +154,14 @@ export function runInDsh({ sessionId, content }) {
                     const scopedSessionId = `${slot.namespace}-${sessionKey}-${randomUUID()}`;
                     // Keep the process warm, but never reuse conversation history.
                     const session = instance.session(scopedSessionId);
-                    const observe = createRunObserver({ model, runId: randomUUID(),
-                        stage: sessionKey.startsWith('memory-') ? 'memory' : 'reply', queueMs, startupMs });
+                    const observe = createRunObserver({ fields, queueMs, startupMs });
                     let result;
                     try {
                         result = await session.run(content, { onNotification: observe.notification });
                         const failure = result.events?.findLast(event => event.type === 'turn/end' && event.data?.reason?.kind === 'error');
                         if (failure) {
-                            const code = failure.data.reason.error?.code;
-                            throw new Error(code === 'RATE_LIMIT' ? 'RATE_LIMIT' : 'Model generation failed');
+                            const cause = failure.data.reason.error;
+                            throw new Error(cause?.code === "RATE_LIMIT" ? "RATE_LIMIT" : "Model generation failed", { cause });
                         }
                         if (!result.finalResponse?.trim()) throw new Error('Model returned an empty response');
                         observe.complete();
@@ -163,13 +172,13 @@ export function runInDsh({ sessionId, content }) {
                     return result.finalResponse.trim();
                 } catch (error) {
                     if (attempt === 0 && isClosedTransportError(error)) {
-                        logError("harness_transport_retry", error, { model });
+                        logError("harness_transport_retry", error, fields);
                         if (instance) await discardHarness(slot, instance);
                         await new Promise(resolve => setTimeout(resolve, 500));
                         continue;
                     }
                     lastError = error;
-                    logError("harness_model_failed", error, { model });
+                    logError("harness_model_failed", error, fields);
                     break;
                 }
               }
@@ -193,4 +202,4 @@ export async function closeDsh() {
     }));
 }
 
-console.log(`DSH reply route: ${REPLY_MODEL} (Anthropic) → ${fallbackModel} (Vertex AI).`);
+console.log(`DSH reply route: ${REPLY_MODEL} (Anthropic API).`);

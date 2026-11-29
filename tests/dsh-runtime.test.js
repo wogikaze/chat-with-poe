@@ -17,7 +17,7 @@ class FakeHarness {
             if (content === 'empty') return { finalResponse: '', events: [] };
             if (content === 'long-running') return new Promise(resolve => onLongRun(resolve));
             if (content === 'disconnect' && instances.indexOf(this) === 0) throw new Error('JSON-RPC input closed');
-            if (content === 'fallback' && this.options.model !== 'gemini-3.1-pro-preview') throw new Error('model unavailable');
+            if (content === 'fallback' && this.options.model !== 'claude-opus-5-5') throw new Error('model unavailable');
             return { finalResponse: content };
         } };
     }
@@ -101,6 +101,6 @@ test('failed models fall through in order until one returns an answer', async ()
     try {
         assert.equal(await runInDsh({ sessionId: 'fallback', content: 'fallback' }), 'fallback');
         assert.deepEqual(instances.slice(start).map(({ options }) => [options.provider, options.model]),
-            [['anthropic', REPLY_MODEL], ['google-vertex', 'gemini-3.1-pro-preview']]);
+            [['anthropic', REPLY_MODEL]]);
     } finally { await closeDsh(); }
 });

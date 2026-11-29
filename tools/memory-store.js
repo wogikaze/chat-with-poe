@@ -1,3 +1,4 @@
+import { logError } from "./errors.js";
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import path from "node:path";
@@ -39,11 +40,12 @@ export class MemoryStore {
                     (SELECT id FROM memories ORDER BY reviewed_at DESC, id LIMIT -1 OFFSET 5000)`);
                 this.writer.exec("COMMIT");
             } catch (error) {
-                this.writer.exec("ROLLBACK");
+                try { this.writer.exec("ROLLBACK"); }
+                catch (rollbackError) { logError("memory_store_rollback_failed", rollbackError); }
                 throw error;
             }
         });
-        this.writes = task.catch(() => {});
+        this.writes = task.catch(error => logError("memory_store_write_failed", error));
         return task;
     }
 

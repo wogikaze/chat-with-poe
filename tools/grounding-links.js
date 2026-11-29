@@ -1,3 +1,4 @@
+import { logError } from "./errors.js";
 import { HttpFetchProvider } from '@deepseek-ai/dsh-web-fetch-http';
 
 export function isGroundingUrl(value) {
@@ -74,7 +75,11 @@ export async function resolveGroundingText(text, { resolve = resolveGroundingLin
         await Promise.all(urls.slice(at, at + 4).map(async url => {
             if (mapping.has(url)) return;
             try { mapping.set(url, await resolve(url, { signal })); }
-            catch { signal?.throwIfAborted(); mapping.set(url, null); }
+            catch (error) {
+                logError("grounding_link_failed", error);
+                signal?.throwIfAborted();
+                mapping.set(url, null);
+            }
         }));
     }
     const formatted = raw => {

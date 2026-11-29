@@ -37,3 +37,26 @@ test("transport failures mentioning timeout settings are not generation timeouts
     assert.equal(errorCategory(error), 'transport_closed');
     assert.ok(!formatDshError(error).includes('制限時間'));
 });
+
+test("nested DSH provider errors preserve HTTP status and reason without the response body", () => {
+    const lines = [];
+    const original = console.error;
+    console.error = value => lines.push(JSON.parse(value));
+    try {
+        const cause = { code: "SERVER", message: JSON.stringify({ error: {
+            code: 503, message: JSON.stringify({ error: {
+                code: 503, status: "UNAVAILABLE",
+                message: "This model is currently experiencing high demand. DUMMY_PROMPT",
+            } }),
+        } }) };
+        logError("harness_model_failed", new Error("Model generation failed", { cause }), {
+            provider: "google", stage: "reply", run_id: "run-123",
+        });
+    } finally { console.error = original; }
+    assert.equal(lines[0].status, 503);
+    assert.equal(lines[0].category, "upstream_unavailable");
+    assert.equal(lines[0].reason, "model_high_demand");
+    assert.equal(lines[0].cause_code, "SERVER");
+    assert.equal(lines[0].run_id, "run-123");
+    assert.ok(!JSON.stringify(lines).includes("DUMMY_PROMPT"));
+});

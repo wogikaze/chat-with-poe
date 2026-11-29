@@ -1,3 +1,5 @@
+import { logError } from './errors.js';
+import { logEvent } from './telemetry.js';
 import { GoogleAuth } from 'google-auth-library';
 import { isGroundingUrl, resolveGroundingLink, resolveGroundingText } from './grounding-links.js';
 
@@ -39,7 +41,12 @@ export function createVertexSearch({ auth = new GoogleAuth({ scopes: ['https://w
                     if (isGroundingUrl(url)) throw new Error('Unresolved publisher link');
                     replacements.set(source.url, url);
                     return { ...source, url, title: source.title === source.url ? new URL(url).hostname : source.title };
-                } catch { signal?.throwIfAborted(); replacements.set(source.url, null); return null; }
+                } catch (error) {
+                    logError('vertex_search_link_failed', error, { model });
+                    signal?.throwIfAborted();
+                    replacements.set(source.url, null);
+                    return null;
+                }
             })));
         }
         const sources = [...new Map(resolved.filter(Boolean).map(source => [source.url, source])).values()];
@@ -49,7 +56,7 @@ export function createVertexSearch({ auth = new GoogleAuth({ scopes: ['https://w
         for (const source of rawSources) if (!replacements.has(source.url)) replacements.set(source.url, null);
         const summary = candidate.content?.parts?.filter(p => !p.thought && p.text).map(p => p.text).join('') || '';
         const content = await resolveGroundingText(summary, { replacements, signal: boundedSignal, resolve: resolveLink });
-        console.log(JSON.stringify({ event: 'web_search_completed', source_count: sources.length }));
+        logEvent('web_search_completed', { source_count: sources.length, model });
         return { content, sources, truncated: rawSources.length > sources.length };
     };
 }
@@ -57,5 +64,11 @@ export const name = 'poe-vertex-search';
 export const inject = ['web'];
 export function apply(ctx) {
     const search = createVertexSearch();
-    ctx.web.registerSearchProvider({ id: 'poe-vertex', available: () => true, search });
+    ctx.web.registerSearchProvider({
+        id: 'poe-vertex', available: () => true,
+        async search(request, signal) {
+            try { return await search(request, signal); }
+            catch (error) { logError('vertex_search_failed', error, { provider: 'google-vertex' }); throw error; }
+        },
+    });
 }

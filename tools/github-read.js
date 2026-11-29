@@ -1,3 +1,4 @@
+import { logEvent } from "./telemetry.js";
 const MAX_BYTES = 4 * 1024 * 1024;
 const OPERATIONS = ['repository', 'tree', 'file', 'issue', 'issue_comments', 'pull_request', 'pull_files', 'commits', 'commit', 'releases', 'search_issues', 'compare'];
 export { OPERATIONS as GITHUB_OPERATIONS };
@@ -63,7 +64,7 @@ export async function readGithub({ repository, operation, ref = 'HEAD', path = '
         const selected = query ? lines.flatMap((text, i) => i + 1 >= start_line && i + 1 <= end_line && text.toLowerCase().includes(query.toLowerCase()) ? [{ line: i + 1, text }] : []) : lines.slice(start_line - 1, end_line).map((text, i) => ({ line: start_line + i, text }));
         // Avoid truncating JSON or a source line silently; expose a clear retry path.
         if (selected.reduce((n, r) => n + r.text.length, 0) > 30000) throw new Error('Source window too large; request fewer lines');
-        console.log(JSON.stringify({ event: 'github_source_read', repository, ref, path, sha: value.sha, start_line, end_line }));
+        logEvent('github_source_read', { start_line, end_line });
         return { repository, ref, path, sha: value.sha, url: value.html_url, total_lines: lines.length, start_line, end_line: Math.min(end_line, lines.length), next_line: end_line < lines.length ? end_line + 1 : null, source: selected.map(r => r.text).join('\n'), ...(query ? { matches: selected.map(r => r.line) } : {}) };
     }
     if (operation === 'issue' || operation === 'pull_request') return { ...issue(value), ...(operation === 'pull_request' ? { base: value.base?.sha, head: value.head?.sha, merged: value.merged, changed_files: value.changed_files } : {}) };

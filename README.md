@@ -32,7 +32,7 @@ Memory now uses a SQLite writer/read-only WAL reader pair, independent AI review
 
 See [AUTO_REPLY.md](AUTO_REPLY.md), [CODE_EXECUTION.md](CODE_EXECUTION.md), and [MEMORY.md](MEMORY.md) for feature details.
 
-DSH keeps a subprocess per active model and starts a fresh session for every reply, status probe, and memory review. It tries Claude Opus 5.5 through the Anthropic API, then Gemini 3.1 Pro through Google Vertex AI. Set `ANTHROPIC_API_KEY` in `.env` to enable Opus. Without a key, DSH uses Gemini directly. The default reasoning effort is medium. Flash Lite is reserved for the automatic-reply classifier and IM fallback. Ordinary answers and research have no overall time limit. Closed transports are replaced when needed.
+DSH keeps a subprocess per active model and starts a fresh session for every reply, status probe, and memory review. It uses Claude Opus 5.5 through the Anthropic API. Set `ANTHROPIC_API_KEY` in `.env`. The default reasoning effort is medium. Flash Lite is reserved for the automatic-reply classifier and IM fallback. Ordinary answers and research have no overall time limit. Closed transports are replaced when needed.
 
 The DSH subprocess launches from `data/dsh-launch`, while its session working directory remains the project root. Bot settings are loaded by the parent and inherited as environment variables, preventing DSH's CLI from re-reading the bot's `.env` as its own bootstrap settings.
 
@@ -47,3 +47,11 @@ Independent custom tools run in parallel through DSH's native scheduler (code ex
 Unmentioned channel conversation waits about ten seconds before reply classification, accumulating posts from all participants. Direct mentions use the short collection path. Mentioning Poe alone asks it to recover and answer the invoking user’s pending request from recent channel history, with an explicit reply target taking priority. See [AUTO_REPLY.md](AUTO_REPLY.md) for batching and context behavior.
 
 Long replies preserve whole URLs, Markdown links and code spans. Fenced code stays together when it fits, otherwise continues at code-line boundaries with balanced fences. An indivisible URL or code line that exceeds the message limit is delivered with the full original response in `reply.md`; interaction attachment fallback retains the original response visibility.
+
+
+Service diagnostics are retained in the systemd journal. Use
+`journalctl --user -u chat-with-poe.service --since '24 hours ago' -o cat`
+to inspect them. Structured model and tool events include the provider, model,
+phase, run ID, and Discord message or interaction ID when available. Failure
+records include recognized HTTP status, error code, category, and reason.
+Retention follows the host journal settings.

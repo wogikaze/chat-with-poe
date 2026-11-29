@@ -1,3 +1,4 @@
+import { logError } from "./errors.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -116,6 +117,7 @@ export async function runCode(language, source) {
             });
             return { ok: true, language: runner.label, exitCode: 0, stdout: limited(result.stdout), stderr: limited(result.stderr) };
         } catch (err) {
+            logError("code_execution_failed", err, { language, exit_code: err.code, reason: err.killed ? "killed" : undefined });
             return {
                 ok: false,
                 language: runner.label,
@@ -126,7 +128,10 @@ export async function runCode(language, source) {
             };
         } finally {
             if (created) {
-                try { await execFileAsync("docker", ["rm", "--force", containerName], { timeout: 5000, maxBuffer: 4096 }); } catch {}
+                try { await execFileAsync("docker", ["rm", "--force", containerName], { timeout: 5000, maxBuffer: 4096 }); }
+                catch (error) {
+                    if (!/No such container/i.test(String(error.stderr))) logError("code_container_cleanup_failed", error, { language });
+                }
             }
             await rm(workdir, { recursive: true, force: true });
         }

@@ -14,7 +14,7 @@ Every classifier attempt, decision, timeout, failure and capacity skip is logged
 
 IM conversions also run independently of pending replies from the same author/channel. They use the dedicated Vertex client (`tools/vertex-chat-client.js`) with Gemma 4 26B A4B, a lightweight Flash-Lite availability fallback, and their own bounded concurrency/deadline. They use up to eight preceding channel messages as text-only conversion context, with a one-second history lookup bound and cache fallback. They do not enter the coordinator's pending messages, so they cannot trigger regeneration of an ordinary answer. See README.md for configuration.
 
-Isolated Discord answer sessions and memory review use `DSH_REPLY_MODEL`, defaulting to `DSH_MODEL`, `GOOGLE_GEMINI_MODEL`, then `gemini-4-carbon`. Ordinary answers have no overall deadline.
+Isolated Discord answer sessions and memory review use Claude Opus 5.5 through Anthropic. Ordinary answers have no overall deadline.
 
 A message containing only the bot mention means “please answer the outstanding request.” The bot reads up to 50 recent channel messages, prioritizes the invoking user’s unanswered request and its supplements, and treats error/input-request notices as unanswered. An explicit Discord reply target takes priority. It asks for clarification only if no request can be identified. Normal context uses the latest 12 messages plus the explicit reply target; all observation-batch messages are retained. History fetch failure falls back to the same channel cache. The model receives deduplicated chronological conversation records and an explicit reply target, preserving speaker attribution.
 

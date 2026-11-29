@@ -18,10 +18,6 @@
         api: anthropic-messages
         baseURL: https://api.anthropic.com
         apiKeyEnv: ANTHROPIC_API_KEY
-        retryPolicy:
-          mode: normal
-          maxRetries: 0
-          backoff: {initialDelayMs: 500, maxDelayMs: 10000, jitterRatio: 0.1}
         models:
           - id: claude-opus-5-5
             name: Claude Opus 5.5

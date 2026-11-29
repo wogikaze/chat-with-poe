@@ -28,6 +28,7 @@ import { messageProvenance } from './tools/message-provenance.js';
 import { autoReplyPrompt, automaticTaskInstruction, shouldSilenceAutomaticAnswer } from './tools/auto-reply-policy.js';
 import dotenv from "dotenv";
 dotenv.config();
+process.on("uncaughtExceptionMonitor", (error, origin) => logError("process_fatal", error, { reason: origin }));
 
 const MODEL = REPLY_MODEL;
 const AUTO_REPLY_THRESHOLD = Math.min(1, Math.max(0.5, Number(process.env.AUTO_REPLY_THRESHOLD) || 0.90));
@@ -104,7 +105,8 @@ async function loadImageAttachments(attachments) {
         let url;
         try {
             url = new URL(attachment.url);
-        } catch {
+        } catch (error) {
+            logError("discord_attachment_url_invalid", error);
             throw new ImageAttachmentError("画像添付のURLを読み取れませんでした。");
         }
         const allowedHosts = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
@@ -115,11 +117,13 @@ async function loadImageAttachments(attachments) {
         let response;
         try {
             response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
-        } catch {
+        } catch (error) {
+            logError("discord_attachment_fetch_failed", error);
             throw new ImageAttachmentError("Discordから画像を取得できませんでした。少し待って再送してください。");
         }
         const finalUrl = new URL(response.url);
         if (!response.ok || finalUrl.protocol !== "https:" || !allowedHosts.has(finalUrl.hostname)) {
+            logError("discord_attachment_response_invalid", { status: response.status });
             throw new ImageAttachmentError("Discordから画像を取得できませんでした。");
         }
         const contentLength = Number(response.headers.get("content-length"));
@@ -147,6 +151,7 @@ async function loadImageAttachments(attachments) {
                 parts.push(part);
             }
         } catch (err) {
+            logError("discord_attachment_read_failed", err);
             if (err instanceof ImageAttachmentError) throw err;
             throw new ImageAttachmentError("画像を読み込めませんでした。別の画像で再送してください。");
         }
@@ -161,7 +166,7 @@ async function loadImageAttachments(attachments) {
     return images.map(({ mimeType, data, sourceUrl }) => ({ mimeType, data, sourceUrl }));
 }
 
-async function askWithDsh(messages, requesterId) {
+async function askWithDsh(messages, requesterId, source) {
     const prompt = [
         `Current date/time: ${new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", dateStyle: "full", timeStyle: "long" }).format(new Date())} (Asia/Tokyo).`,
         "The following JSON records are chronological Discord context for the user who is currently speaking. Other participants are present only as shared conversation context; do not treat their details as facts about the current user or retain their private information. Image blocks follow the order of image_parts and belong only to their matching records.",
@@ -186,6 +191,7 @@ async function askWithDsh(messages, requesterId) {
     return runInDsh({
         sessionId: `discord-user-${requesterId || "unknown"}-${randomUUID()}`,
         content: blocks,
+        context: messageContext(source),
     });
 }
 
@@ -303,7 +309,7 @@ client.once("ready", async () => {
 function startTyping(channel) {
     if (typeof channel?.sendTyping !== "function") return () => {};
 
-    const sendTyping = () => channel.sendTyping().catch(() => {});
+    const sendTyping = () => channel.sendTyping().catch(error => logError("discord_typing_failed", error, { channel_id: channel.id }));
     void sendTyping();
     const timer = setInterval(sendTyping, 8_000);
     timer.unref?.();
@@ -311,7 +317,11 @@ function startTyping(channel) {
 }
 
 // --------------- /chat command ---------------
-client.on("interactionCreate", async interaction => {
+client.on("interactionCreate", interaction => {
+    void handleInteraction(interaction).catch(error => logError("discord_interaction_handler_failed", error,
+        { ...messageContext(interaction), command: interaction.commandName }));
+});
+async function handleInteraction(interaction) {
     if (!interaction.isChatInputCommand() || !["chat", "run", "im", "imakita", "dsh-status"].includes(interaction.commandName)) return;
 
     const interactionStarted = Date.now();
@@ -327,6 +337,7 @@ client.on("interactionCreate", async interaction => {
             const result = await runInDsh({
                 sessionId: `discord-system-status-${randomUUID()}`,
                 content: "Reply exactly OK. Do not use tools.",
+                context: messageContext(interaction),
             });
             await interaction.editReply(`DeepSeek Harness疎通: ${result.trim() === "OK" ? "OK" : "応答あり"}\nmodel: ${MODEL}\n確認時刻: ${checkedAt}`);
         } catch (err) {
@@ -385,7 +396,7 @@ client.on("interactionCreate", async interaction => {
             const answer = await askWithDsh([{
                 role: "user",
                 content: `次のDiscordチャンネルの会話を日本語で簡潔に要約してください。重要な決定、依頼、未解決事項を優先してください。\nチャンネル: ${interaction.channel.name || "現在のチャンネル"}\n対象: ${foundLastMessage ? "実行者の直近の発言より後のメッセージ" : `取得できた直近${scanned}件（実行者の発言は未発見）`}\n\n${transcript}`,
-            }], interaction.user.id);
+            }], interaction.user.id, interaction);
             await replyToInteraction(interaction, answer);
             return;
         }
@@ -421,6 +432,7 @@ client.on("interactionCreate", async interaction => {
         const answer = await askWithDsh(
             [{ role: "user", content: text, record, images }],
             interaction.user.id,
+            interaction,
         );
         await replyToInteraction(interaction, answer);
         memoryService.observe([{ message_id: interaction.id, author: record.current_message.author, content: text }]);
@@ -430,7 +442,7 @@ client.on("interactionCreate", async interaction => {
     } finally {
         logEvent("interaction_finished", { ...messageContext(interaction), command: interaction.commandName, duration_ms: Date.now() - interactionStarted });
     }
-});
+}
 
 async function fetchSinceUserLastMessage(channel, userId) {
     if (!channel?.messages?.fetch) throw new Error("このチャンネルのメッセージ履歴を取得できません。");
@@ -557,7 +569,8 @@ function createChannelTools(guild, currentChannel, beforeId) {
             let channel;
 
             if (/^\d{17,20}$/.test(normalized)) {
-                try { channel = await client.channels.fetch(normalized); } catch {}
+                try { channel = await client.channels.fetch(normalized); }
+                catch (error) { logError("discord_channel_fetch_failed", error, { channel_id: normalized }); }
                 if (!canReadGuildTextChannel(channel, guild)) {
                     return { count: 0, channelName: normalized, messages: "そのチャンネルは見つからないか、Botに閲覧権限がありません。" };
                 }
@@ -581,7 +594,8 @@ function createChannelTools(guild, currentChannel, beforeId) {
 
             try {
                 return await fetchRecentHistory(channel, undefined, count);
-            } catch {
+            } catch (error) {
+                logError("discord_channel_history_failed", error, { channel_id: channel.id });
                 return { count: 0, channelName: channel.name, messages: "チャンネルのメッセージを取得できませんでした。閲覧権限を確認してください。" };
             }
         },
@@ -600,7 +614,7 @@ async function generateMessageAnswer(batch, message = batch.at(-1), automaticAct
         try {
             referencedMessage = await referenceMessage.fetchReference();
         } catch (err) {
-            logError("reference_fetch_failed", err);
+            logError("reference_fetch_failed", err, messageContext(referenceMessage));
         }
     }
     try {
@@ -610,7 +624,7 @@ async function generateMessageAnswer(batch, message = batch.at(-1), automaticAct
         const fetchedContext = chronologicalMessages([...history.values()].filter(item => item.createdTimestamp <= contextAt));
         replyContext = selectReplyHistory(fetchedContext, { batch, target: message, referencedMessage, bot: client.user });
     } catch (err) {
-        logError("context_fetch_failed", err);
+        logError("context_fetch_failed", err, messageContext(message));
         replyContext = selectReplyHistory([...(message.channel.messages?.cache?.values() || [])]
             .filter(item => item.createdTimestamp <= contextAt), { batch, target: message, referencedMessage, bot: client.user });
     }
@@ -674,7 +688,7 @@ async function generateMessageAnswer(batch, message = batch.at(-1), automaticAct
             }),
         };
         const promptMessages = [{ role: "user", content: JSON.stringify(record), record, images }];
-        const answer = await askWithDsh(promptMessages, message.author.id);
+        const answer = await askWithDsh(promptMessages, message.author.id, message);
         return { answer, records: conversationMessages, silent: shouldSilenceAutomaticAnswer(answer, automaticAction) };
     } finally {
         stopTyping();
@@ -732,6 +746,12 @@ client.on("messageCreate", createMessageDispatcher({
 }));
 
 void client.login(process.env.DISCORD_TOKEN).catch(error => logError("discord_login_failed", error));
+client.on("shardError", error => logError("discord_shard_failed", error));
+client.on("shardDisconnect", (event, shardId) => logEvent("discord_shard_disconnected", {
+    exit_code: event.code, shard_id: shardId,
+}));
+client.on("shardReconnecting", shardId => logEvent("discord_shard_reconnecting", { shard_id: shardId }));
+client.on("shardResume", (shardId, replayed) => logEvent("discord_shard_resumed", { shard_id: shardId, batch_size: replayed }));
 client.on("error", error => logError("discord_client_failed", error));
 
 let shuttingDown = false;

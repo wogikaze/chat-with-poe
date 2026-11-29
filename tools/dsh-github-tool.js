@@ -1,3 +1,4 @@
+import { logError } from "./errors.js";
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { readGithub, GITHUB_OPERATIONS } from './github-read.js';
 
@@ -28,7 +29,10 @@ export function apply(ctx) {
                 if (result.length > 80000) return JSON.stringify({ error: 'Result exceeds output budget; narrow query or read a smaller source line range/individual files' });
                 return result;
             }
-            catch (error) { return JSON.stringify({ error: error.message }); }
+            catch (error) {
+                logError("github_tool_failed", error, { tool: "read_github" });
+                return JSON.stringify({ error: error.message });
+            }
         },
     }));
 }
