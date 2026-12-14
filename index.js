@@ -1,3 +1,4 @@
+import { prepareDshImage } from "./tools/dsh-image.js";
 import { messageAttachments, forwardedContext } from "./tools/message-attachments.js";
 import { createAutoReplyService } from "./tools/auto-reply-service.js";
 import { logEvent, messageContext } from "./tools/telemetry.js";
@@ -155,12 +156,19 @@ async function loadImageAttachments(attachments) {
             if (err instanceof ImageAttachmentError) throw err;
             throw new ImageAttachmentError("画像を読み込めませんでした。別の画像で再送してください。");
         }
-        const data = Buffer.concat(parts, byteLength);
+        let prepared;
+        try {
+            prepared = await prepareDshImage(Buffer.concat(parts, byteLength), mimeType);
+        } catch (error) {
+            logError("image_prepare_failed", error);
+            throw new ImageAttachmentError("画像を処理できませんでした。縮小して再送してください。");
+        }
+        const { data } = prepared;
         const totalBytes = images.reduce((total, image) => total + image.byteLength, 0) + data.length;
         if (totalBytes > MAX_TOTAL_IMAGE_BYTES) {
             throw new ImageAttachmentError("画像の合計上限は10 MBです。画像の枚数かサイズを減らして再送してください。");
         }
-        images.push({ mimeType, data: data.toString("base64"), byteLength: data.length, sourceUrl: attachment.url });
+        images.push({ mimeType: prepared.mimeType, data: data.toString("base64"), byteLength: data.length, sourceUrl: attachment.url });
     }
 
     return images.map(({ mimeType, data, sourceUrl }) => ({ mimeType, data, sourceUrl }));
@@ -646,7 +654,17 @@ async function generateMessageAnswer(batch, message = batch.at(-1), automaticAct
     const stopTyping = startTyping(message.channel);
     try {
         const imageCandidates = allAttachments.filter(isImageAttachment).slice(-MAX_IMAGE_COUNT);
-        const images = await loadImageAttachments(imageCandidates);
+        let images;
+        try {
+            images = await loadImageAttachments(imageCandidates);
+        } catch (error) {
+            // A broken historical attachment must not block subsequent messages.
+            const current = new Set(batch.flatMap(item => messageAttachments(item)).map(file => file.url));
+            const required = imageCandidates.filter(file => current.has(file.url));
+            if (!(error instanceof ImageAttachmentError) || required.length === imageCandidates.length) throw error;
+            logError("history_image_load_failed", error);
+            images = await loadImageAttachments(required);
+        }
         const imagePartByUrl = new Map(images.map((image, index) => [image.sourceUrl, index + 2]));
         const conversation = chronologicalMessages([...replyContext, ...batch]);
         const contextMessageIds = new Set(conversation.map(item => item.id));
